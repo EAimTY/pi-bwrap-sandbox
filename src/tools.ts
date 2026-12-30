@@ -1,6 +1,7 @@
 import type { Dirent } from "node:fs";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -114,7 +115,7 @@ export function createSandboxedWriteTool(
             const fence = toPathFence(sandbox);
             // Validate target before createWriteToolDefinition invokes ops.mkdir so a denied
             // file path (e.g. matching denyProjectGlobs) never leaves behind an empty directory.
-            await assertPathAllowed(params.path, effectiveCwd, fence, "write");
+            await assertPathAllowed(expandLeadingTilde(params.path), effectiveCwd, fence, "write");
             const operations = createWriteOperations(effectiveCwd, fence);
             return createWriteToolDefinition(effectiveCwd, { operations }).execute(
                 toolCallId,
@@ -140,7 +141,12 @@ export function createSandboxedEditTool(
             const sandbox = await getReadySandbox(getState, effectiveCwd);
             const fence = toPathFence(sandbox);
             try {
-                await assertPathAllowed(params.path, effectiveCwd, fence, "read");
+                await assertPathAllowed(
+                    expandLeadingTilde(params.path),
+                    effectiveCwd,
+                    fence,
+                    "read",
+                );
             } catch (error) {
                 if (error instanceof SandboxError) {
                     throw error;
@@ -195,7 +201,7 @@ export function createSandboxedGrepTool(
             const sandbox = await getReadySandbox(getState, effectiveCwd);
             const fence = toPathFence(sandbox);
 
-            const requestedPath = params.path || ".";
+            const requestedPath = expandLeadingTilde(params.path || ".");
             let realSearchPath: string;
             try {
                 realSearchPath = await assertPathAllowed(
@@ -567,8 +573,7 @@ export function createSandboxedLsTool(
             const effectiveCwd = ctx?.cwd || cwd;
             const sandbox = await getReadySandbox(getState, effectiveCwd);
             const fence = toPathFence(sandbox);
-            const requestedDir = path.resolve(effectiveCwd, params.path || ".");
-            const operations = createLsOperations(effectiveCwd, fence, requestedDir);
+            const operations = createLsOperations(effectiveCwd, fence);
             return createLsToolDefinition(effectiveCwd, { operations }).execute(
                 toolCallId,
                 params,
@@ -763,7 +768,9 @@ function createFindOperations(baseDir: string, fence: PathFence): FindOperations
     };
 }
 
-function createLsOperations(baseDir: string, fence: PathFence, requestedDir: string): LsOperations {
+function createLsOperations(baseDir: string, fence: PathFence): LsOperations {
+    let listedDir: { readonly lexical: string; readonly real: string } | undefined;
+
     return {
         async exists(absolutePath: string): Promise<boolean> {
             try {
@@ -778,22 +785,28 @@ function createLsOperations(baseDir: string, fence: PathFence, requestedDir: str
         },
         async stat(absolutePath: string): Promise<{ isDirectory: () => boolean }> {
             const resolved = path.resolve(baseDir, absolutePath);
-            if (resolved === requestedDir) {
+            if (listedDir === undefined) {
                 const realDir = await assertPathAllowed(resolved, baseDir, fence, "stat");
+                listedDir = { lexical: resolved, real: realDir };
                 return lstat(realDir);
             }
 
-            assertLexicalPathAllowed(resolved, fence);
-            const entryStat = await lstat(resolved);
+            const canonicalCandidate = isPathWithin(listedDir.lexical, resolved)
+                ? path.join(listedDir.real, path.relative(listedDir.lexical, resolved))
+                : resolved;
+            assertLexicalPathAllowed(canonicalCandidate, fence);
+            const entryStat = await lstat(canonicalCandidate);
             if (entryStat.isSymbolicLink()) {
-                await assertSymlinkTargetLexicallyAllowed(resolved, fence);
+                await assertSymlinkTargetLexicallyAllowed(canonicalCandidate, fence);
             } else if (entryStat.isDirectory()) {
-                assertLexicalPathAllowed(resolved, fence, true);
+                assertLexicalPathAllowed(canonicalCandidate, fence, true);
             }
             return entryStat;
         },
         async readdir(absolutePath: string): Promise<string[]> {
-            const realDir = await assertPathAllowed(absolutePath, baseDir, fence, "stat");
+            const resolved = path.resolve(baseDir, absolutePath);
+            const realDir = await assertPathAllowed(resolved, baseDir, fence, "stat");
+            listedDir = { lexical: resolved, real: realDir };
             const entries = await readdir(realDir);
             const allowed: string[] = [];
 
@@ -1315,6 +1328,16 @@ function startsWithAscii(buffer: Buffer, offset: number, text: string): boolean 
         }
     }
     return true;
+}
+
+function expandLeadingTilde(rawPath: string): string {
+    if (rawPath === "~") {
+        return os.homedir();
+    }
+    if (rawPath.startsWith("~/")) {
+        return path.join(os.homedir(), rawPath.slice(2));
+    }
+    return rawPath;
 }
 
 function isErrnoCode(error: unknown, code: string): boolean {

@@ -36,8 +36,11 @@ export interface MaskEntry {
     readonly kind: "file" | "dir";
 }
 
+export type BwrapNamespaceMode = "unshare-all" | "root-explicit";
+
 export interface SandboxContext {
     readonly bwrapBin: string;
+    readonly namespaceMode: BwrapNamespaceMode;
     readonly realProjectRoot: string;
     readonly realAgentDir: string;
     readonly realHome?: string;
@@ -68,6 +71,7 @@ export interface ProbeBwrapOptions {
 
 export interface BuildBwrapArgsInput {
     readonly hasNetwork: boolean;
+    readonly namespaceMode?: BwrapNamespaceMode;
     readonly isGitWorktreeWritable: boolean;
     readonly realProjectRoot: string;
     readonly realHome?: string;
@@ -131,11 +135,20 @@ const CACHE_ENV_KEYS: ReadonlySet<string> = new Set([
     "XDG_CACHE_HOME",
 ]);
 
-export function buildBaseFlags(hasNetwork: boolean): readonly string[] {
-    const flags = ["--unshare-all"];
-    if (hasNetwork) {
-        flags.push("--share-net");
-    }
+export function buildBaseFlags(
+    hasNetwork: boolean,
+    namespaceMode: BwrapNamespaceMode = "unshare-all",
+): readonly string[] {
+    const flags =
+        namespaceMode === "root-explicit"
+            ? [
+                  "--unshare-pid",
+                  "--unshare-ipc",
+                  "--unshare-uts",
+                  "--unshare-cgroup-try",
+                  ...(hasNetwork ? [] : ["--unshare-net"]),
+              ]
+            : ["--unshare-all", ...(hasNetwork ? ["--share-net"] : [])];
     flags.push(
         "--die-with-parent",
         "--new-session",
@@ -213,16 +226,49 @@ export async function collectEtcMountArgs(hasNetwork: boolean): Promise<readonly
     return args;
 }
 
-export async function probeBwrap(options?: ProbeBwrapOptions): Promise<void> {
+export async function probeBwrap(options?: ProbeBwrapOptions): Promise<BwrapNamespaceMode> {
     const bwrapBin = options?.bwrapBin ?? DEFAULT_BWRAP_BIN;
     const hasNetwork = options?.hasNetwork ?? false;
     const systemMountArgs = options?.systemMountArgs ?? (await collectSystemMountArgs());
-    const args = [...buildBaseFlags(hasNetwork), ...systemMountArgs, "--", "/bin/true"];
 
+    try {
+        await runBwrapProbe(
+            bwrapBin,
+            [...buildBaseFlags(hasNetwork, "unshare-all"), ...systemMountArgs, "--", "/bin/true"],
+            options?.env,
+        );
+        return "unshare-all";
+    } catch (error) {
+        const isRootProcMountDenied =
+            typeof process.getuid === "function" &&
+            process.getuid() === 0 &&
+            error instanceof SandboxError &&
+            error.message.includes("Can't mount proc on /proc");
+        if (!isRootProcMountDenied) {
+            throw error;
+        }
+    }
+
+    // In privileged containers with overmounted /proc (e.g. LXC/LXCFS), Linux forbids mounting
+    // fresh procfs inside a nested user namespace. Retry with explicit PID/IPC/UTS/cgroup/net
+    // unsharing while keeping fresh /proc, --cap-drop ALL, and NoNewPrivs.
+    await runBwrapProbe(
+        bwrapBin,
+        [...buildBaseFlags(hasNetwork, "root-explicit"), ...systemMountArgs, "--", "/bin/true"],
+        options?.env,
+    );
+    return "root-explicit";
+}
+
+async function runBwrapProbe(
+    bwrapBin: string,
+    args: readonly string[],
+    env?: Readonly<Record<string, string | undefined>>,
+): Promise<void> {
     await new Promise<void>((resolve, reject) => {
         const child = spawn(bwrapBin, args, {
             stdio: ["ignore", "ignore", "pipe"],
-            ...(options?.env !== undefined ? { env: options.env } : {}),
+            ...(env !== undefined ? { env } : {}),
         });
 
         const stderrChunks: Buffer[] = [];
@@ -387,7 +433,7 @@ export function buildBwrapArgs(input: BuildBwrapArgsInput): readonly string[] {
     }
 
     const args: string[] = [
-        ...buildBaseFlags(input.hasNetwork),
+        ...buildBaseFlags(input.hasNetwork, input.namespaceMode ?? "unshare-all"),
         ...input.systemMountArgs,
         ...input.etcMountArgs,
     ];
@@ -538,7 +584,7 @@ export async function createSandboxContext(
     const systemMountArgs = await collectSystemMountArgs();
     const etcMountArgs = await collectEtcMountArgs(config.hasNetwork);
 
-    await probeBwrap({
+    const namespaceMode = await probeBwrap({
         bwrapBin,
         hasNetwork: config.hasNetwork,
         systemMountArgs,
@@ -552,6 +598,7 @@ export async function createSandboxContext(
 
     const context: {
         bwrapBin: string;
+        namespaceMode: BwrapNamespaceMode;
         realProjectRoot: string;
         realAgentDir: string;
         realHome?: string;
@@ -567,6 +614,7 @@ export async function createSandboxContext(
         etcMountArgs: readonly string[];
     } = {
         bwrapBin,
+        namespaceMode,
         realProjectRoot,
         realAgentDir,
         hasNetwork: config.hasNetwork,
@@ -622,6 +670,7 @@ export async function execInSandbox(
 
     const buildInput: {
         hasNetwork: boolean;
+        namespaceMode: BwrapNamespaceMode;
         isGitWorktreeWritable: boolean;
         realProjectRoot: string;
         realHome?: string;
@@ -638,6 +687,7 @@ export async function execInSandbox(
         command: readonly string[];
     } = {
         hasNetwork: ctx.hasNetwork,
+        namespaceMode: ctx.namespaceMode,
         isGitWorktreeWritable: ctx.isGitWorktreeWritable,
         realProjectRoot: ctx.realProjectRoot,
         roBindMounts: ctx.roBindMounts,

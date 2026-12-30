@@ -42,6 +42,7 @@ function makeFakeContext(
 ): SandboxContext {
     return {
         bwrapBin: "bwrap",
+        namespaceMode: "unshare-all",
         realProjectRoot: projectRoot,
         realAgentDir: path.join(projectRoot, ".agent-dir-default"),
         hasNetwork: false,
@@ -583,6 +584,18 @@ describe("ls tool", () => {
             ctx,
         );
         assert.equal(getTextOutput(linkedDir.content), "inner.txt");
+
+        // Listing through a symlinked project cwd must still work and enforce canonical globs.
+        const cwdLink = path.join(base, "project-link");
+        await symlink(projectRoot, cwdLink);
+        const symlinkedCwdRes = await tools.ls.execute(
+            "l2-cwd-link",
+            {},
+            undefined,
+            undefined,
+            makeExtensionCtx(cwdLink),
+        );
+        assert.equal(getTextOutput(symlinkedCwdRes.content), "alpha.txt\nsub/\nsub-link");
 
         await assert.rejects(
             () => tools.ls.execute("l3", { path: "../outside" }, undefined, undefined, ctx),

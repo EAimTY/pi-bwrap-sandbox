@@ -14,7 +14,7 @@ A default-deny `bubblewrap` (`bwrap`) security sandbox extension for [Pi](https:
 1. **Startup flags**: run Pi with `--no-approve --no-context-files` so untrusted project configs, extensions, and ancestor context files are not loaded before the sandbox activates.
 2. **Default-deny tool policy**: allows only the 7 built-in tools by default; all other tools are blocked unless matched by `extraTools`.
 3. **Built-in file tool isolation**: enforces canonical path checks (`realpath`, `O_NOFOLLOW`, `lstat`-only traversal) on `read`, `write`, `edit`, `find`, and `ls`, and runs `grep` (`rg`) inside `bwrap` so all tools share one filesystem boundary.
-4. **Kernel-level `bwrap` sandbox**: isolates `bash` and `grep` with `--unshare-all` (plus `--share-net` only when `network: true`), `--cap-drop ALL`, `--clearenv`, `--die-with-parent`, `--new-session`, a fresh `/proc`, a blanked `$HOME` tmpfs, read-only system mounts with sensitive `/etc` masking, and a single read-write bind mount for the active project directory.
+4. **Kernel-level `bwrap` sandbox**: isolates `bash` and `grep` with `--unshare-all` (plus `--share-net` only when `network: true`; under `uid=0` in containers where nested user namespaces cannot mount `/proc`, falls back to explicit PID/IPC/UTS/cgroup/net unsharing), `--cap-drop ALL`, `--clearenv`, `--die-with-parent`, `--new-session`, a fresh `/proc`, a blanked `$HOME` tmpfs, read-only system mounts with sensitive `/etc` masking, and a single read-write bind mount for the active project directory.
 
 ## Requirements
 

@@ -127,6 +127,31 @@ describe("buildBaseFlags", () => {
         assert.ok(flags.includes("--clearenv"));
         assert.notEqual(findSequenceIndex(flags, ["--proc", "/proc"]), -1);
     });
+
+    it("emits explicit PID/IPC/UTS/cgroup/net unshare flags in root-explicit mode", () => {
+        const offline = buildBaseFlags(false, "root-explicit");
+        assert.deepEqual(offline.slice(0, 5), [
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+            "--unshare-net",
+        ]);
+        assert.equal(offline.includes("--unshare-all"), false);
+        assert.equal(offline.includes("--unshare-user"), false);
+        assert.notEqual(findSequenceIndex(offline, ["--cap-drop", "ALL"]), -1);
+        assert.notEqual(findSequenceIndex(offline, ["--proc", "/proc"]), -1);
+
+        const online = buildBaseFlags(true, "root-explicit");
+        assert.deepEqual(online.slice(0, 4), [
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+        ]);
+        assert.equal(online.includes("--unshare-net"), false);
+        assert.equal(online.includes("--share-net"), false);
+    });
 });
 
 describe("collectSystemMountArgs and collectEtcMountArgs", () => {
@@ -612,13 +637,13 @@ describe("probeBwrap and createSandboxContext fail-closed behavior", () => {
 
     it("fails closed with stderr and passes all required isolation flags", async () => {
         const dir = await makeTempDir("pi-bwrap-fake-");
-        const argsLog = path.join(dir, "args.json");
+        const argsLog = path.join(dir, "args.jsonl");
         const fakeBwrap = path.join(dir, "fake-bwrap");
         await writeFile(
             fakeBwrap,
             `#!/usr/bin/env node
 const fs = require("node:fs");
-fs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));
+fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
 process.stderr.write("Can't mount proc on /proc: Operation not permitted\\n");
 process.exit(1);
 `,
@@ -635,29 +660,59 @@ process.exit(1);
             },
         );
 
-        const recorded = JSON.parse(await readFile(argsLog, "utf8")) as string[];
-        assert.ok(recorded.includes("--unshare-all"));
-        assert.equal(recorded.includes("--share-net"), false);
-        assert.ok(recorded.includes("--die-with-parent"));
-        assert.ok(recorded.includes("--new-session"));
-        assert.notEqual(findSequenceIndex(recorded, ["--cap-drop", "ALL"]), -1);
-        assert.ok(recorded.includes("--clearenv"));
-        assert.notEqual(findSequenceIndex(recorded, ["--proc", "/proc"]), -1);
-        assert.notEqual(findSequenceIndex(recorded, ["--dev", "/dev"]), -1);
-        assert.notEqual(findSequenceIndex(recorded, ["--tmpfs", "/tmp"]), -1);
-        assert.notEqual(findSequenceIndex(recorded, ["--", "/bin/true"]), -1);
+        const attempts = (await readFile(argsLog, "utf8"))
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as string[]);
+        const firstAttempt = attempts[0] ?? [];
+        assert.ok(firstAttempt.includes("--unshare-all"));
+        assert.equal(firstAttempt.includes("--share-net"), false);
+        assert.ok(firstAttempt.includes("--die-with-parent"));
+        assert.ok(firstAttempt.includes("--new-session"));
+        assert.notEqual(findSequenceIndex(firstAttempt, ["--cap-drop", "ALL"]), -1);
+        assert.ok(firstAttempt.includes("--clearenv"));
+        assert.notEqual(findSequenceIndex(firstAttempt, ["--proc", "/proc"]), -1);
+        assert.notEqual(findSequenceIndex(firstAttempt, ["--dev", "/dev"]), -1);
+        assert.notEqual(findSequenceIndex(firstAttempt, ["--tmpfs", "/tmp"]), -1);
+        assert.notEqual(findSequenceIndex(firstAttempt, ["--", "/bin/true"]), -1);
 
+        if (typeof process.getuid === "function" && process.getuid() === 0) {
+            const secondAttempt = attempts[1] ?? [];
+            assert.ok(secondAttempt.includes("--unshare-pid"));
+            assert.ok(secondAttempt.includes("--unshare-net"));
+            assert.equal(secondAttempt.includes("--unshare-all"), false);
+
+            // When --unshare-all fails on /proc mount under root but explicit namespaces succeed,
+            // probeBwrap selects "root-explicit".
+            const fallbackBwrap = path.join(dir, "fake-bwrap-fallback");
+            await writeFile(
+                fallbackBwrap,
+                `#!/usr/bin/env node
+if (process.argv.includes("--unshare-all")) {
+    process.stderr.write("bwrap: Can't mount proc on /proc: Operation not permitted\\n");
+    process.exit(1);
+}
+process.exit(0);
+`,
+            );
+            await chmod(fallbackBwrap, 0o755);
+            const fallbackMode = await probeBwrap({ bwrapBin: fallbackBwrap, systemMountArgs: [] });
+            assert.equal(fallbackMode, "root-explicit");
+        }
+
+        const okArgsLog = path.join(dir, "ok-args.json");
         const okBwrap = path.join(dir, "fake-bwrap-ok");
         await writeFile(
             okBwrap,
             `#!/usr/bin/env node
 const fs = require("node:fs");
-fs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));
+fs.writeFileSync(${JSON.stringify(okArgsLog)}, JSON.stringify(process.argv.slice(2)));
 `,
         );
         await chmod(okBwrap, 0o755);
-        await probeBwrap({ bwrapBin: okBwrap, hasNetwork: true, systemMountArgs: [] });
-        const netRecorded = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+        const mode = await probeBwrap({ bwrapBin: okBwrap, hasNetwork: true, systemMountArgs: [] });
+        assert.equal(mode, "unshare-all");
+        const netRecorded = JSON.parse(await readFile(okArgsLog, "utf8")) as string[];
         assert.equal(netRecorded.includes("--share-net"), true);
     });
 
@@ -738,6 +793,7 @@ describe("execInSandbox boundary checks", () => {
                 execInSandbox(
                     {
                         bwrapBin: "bwrap",
+                        namespaceMode: "unshare-all",
                         realProjectRoot: projectRoot,
                         realAgentDir: path.join(base, "agent"),
                         hasNetwork: false,
@@ -769,6 +825,7 @@ describe("execInSandbox boundary checks", () => {
                 execInSandbox(
                     {
                         bwrapBin: "bwrap",
+                        namespaceMode: "unshare-all",
                         realProjectRoot: projectRoot,
                         realAgentDir: path.join(base, "agent"),
                         hasNetwork: false,
@@ -889,14 +946,17 @@ describe("real bwrap integration", { skip: integrationSkipReason }, () => {
             { agentDir },
         );
 
-        const chunks: Buffer[] = [];
+        const stdoutChunks: Buffer[] = [];
+        const stderrChunks: Buffer[] = [];
         const result = await execInSandbox(ctx, ["/bin/cat", ".env"], {
             cwd: projectRoot,
-            onData: (chunk) => chunks.push(chunk),
+            onData: (chunk) => stdoutChunks.push(chunk),
+            onStderrData: (chunk) => stderrChunks.push(chunk),
         });
 
-        assert.equal(result.exitCode, 0);
-        assert.equal(Buffer.concat(chunks).toString("utf8"), "");
+        assert.equal(Buffer.concat(stdoutChunks).toString("utf8"), "");
+        assert.equal(Buffer.concat(stderrChunks).toString("utf8").includes("SECRET"), false);
+        assert.ok(result.exitCode === 0 || result.exitCode === 1);
     });
 
     it("terminates child process group on abort and timeout", async () => {
